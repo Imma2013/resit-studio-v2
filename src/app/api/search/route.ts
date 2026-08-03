@@ -1,12 +1,62 @@
 import { NextRequest } from 'next/server';
-import { searchSearxng } from '@/lib/searxng';
-import { fetchAndExtractPage, extractDomain } from '@/lib/scraper';
+import { searchDuckDuckGo } from '@/lib/duckduckgo';
+import { searchSearxng, extractDomain } from '@/lib/searxng';
+import { fetchAndExtractPage } from '@/lib/scraper';
 import { rankAndFilterQuotes } from '@/lib/quoteRanker';
 import { PRIMARY_MODEL, FALLBACK_MODEL, fetchOpenRouterStream } from '@/lib/openrouter';
 
 export const runtime = 'nodejs';
 
-const DEFAULT_OPENROUTER_KEY = process.env.OPENROUTER_API_KEY || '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';
+interface SearchResult {
+  title: string;
+  url: string;
+  content: string;
+  engine: string;
+}
+
+/**
+ * Multi-provider search cascade:
+ * 1. DuckDuckGo (HTML scrape + duck-duck-scrape lib)
+ * 2. SearXNG (if SEARXNG_URL is configured)
+ *
+ * Deduplicates across all providers and returns up to 8 results.
+ */
+async function discoverSources(query: string): Promise<SearchResult[]> {
+  const allResults: SearchResult[] = [];
+  const seenUrls = new Set<string>();
+
+  function addResults(results: SearchResult[]) {
+    for (const r of results) {
+      if (r.url && !seenUrls.has(r.url)) {
+        seenUrls.add(r.url);
+        allResults.push(r);
+      }
+    }
+  }
+
+  // Provider 1: DuckDuckGo (HTML scrape → duck-duck-scrape lib)
+  try {
+    const ddgResults = await searchDuckDuckGo(query);
+    addResults(ddgResults);
+    console.log(`[Quill] DDG returned ${ddgResults.length} results`);
+  } catch (err) {
+    console.warn('[Quill] DDG search failed:', (err as Error).message);
+  }
+
+  // Provider 2: SearXNG (optional fallback — only if configured and we need more)
+  if (allResults.length < 5 && process.env.SEARXNG_URL) {
+    try {
+      const searxResults = await searchSearxng(query, process.env.SEARXNG_URL);
+      addResults(searxResults);
+      console.log(`[Quill] SearXNG returned ${searxResults.length} results (total: ${allResults.length})`);
+    } catch (err) {
+      console.warn('[Quill] SearXNG fallback failed:', (err as Error).message);
+    }
+  }
+
+  console.log(`[Quill] Total unique sources: ${allResults.length} for query: "${query.substring(0, 50)}"`);
+  return allResults.slice(0, 8);
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -16,7 +66,7 @@ export async function POST(req: NextRequest) {
       return new Response(JSON.stringify({ error: 'Query is required' }), { status: 400 });
     }
 
-    const apiKey = openRouterKey || DEFAULT_OPENROUTER_KEY;
+    const apiKey = openRouterKey || process.env.OPENROUTER_API_KEY || '';
     if (!apiKey) {
       return new Response(
         JSON.stringify({ error: 'OpenRouter API key is required. Please set your API key in settings.' }),
@@ -24,11 +74,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Step 1: Execute SearXNG Search (Vane style query broker)
-    const searchResults = await searchSearxng(query, process.env.SEARXNG_URL);
+    // Step 1: Multi-provider search cascade
+    const searchResults = await discoverSources(query);
 
     if (searchResults.length === 0) {
-      return new Response(JSON.stringify({ error: 'No web search results found.' }), { status: 404 });
+      return new Response(JSON.stringify({ error: 'No web search results found. All search providers returned empty results.' }), { status: 404 });
     }
 
     const sources = searchResults.map(r => ({
@@ -51,7 +101,7 @@ export async function POST(req: NextRequest) {
 
     const rankedQuotes = rankAndFilterQuotes(query, rawItems);
 
-    // Step 3: Stream OpenRouter response (Owaves Clean Layout + Vane Sources)
+    // Step 3: Stream OpenRouter response
     const encoder = new TextEncoder();
     const customReadable = new ReadableStream({
       async start(controller) {
@@ -74,7 +124,7 @@ export async function POST(req: NextRequest) {
 
 CRITICAL GROUND RULES (OWAVES EDITORIAL STYLE):
 1. YOUR PRIMARY DUTY IS TO USE VERBATIM QUOTES. Do NOT rely solely on paraphrased summaries.
-2. Render verbatim quotes naturally with clean quotation marks: “...”
+2. Render verbatim quotes naturally with clean quotation marks: "..."
 3. Below every quote, include an explicit attribution line with source name and inline citation badge:
    — Author / Source Name [1]
 4. Follow each quote with concise context commentary.
@@ -94,15 +144,16 @@ Synthesize a clean, analytical Owaves-style answer to the query using the direct
           const chosenModel = model || PRIMARY_MODEL;
           let response = await fetchOpenRouterStream(apiKey, chosenModel, systemPrompt, userPrompt);
 
-          // Fallback to fallback model (openai/gpt-oss-20b:free) if primary fails
+          // Fallback to fallback model if primary fails
           if (!response.ok && chosenModel === PRIMARY_MODEL) {
-            console.warn(`Primary model (${PRIMARY_MODEL}) failed, switching to fallback (${FALLBACK_MODEL})...`);
+            console.warn(`[Quill] Primary model (${PRIMARY_MODEL}) failed, switching to fallback (${FALLBACK_MODEL})...`);
             response = await fetchOpenRouterStream(apiKey, FALLBACK_MODEL, systemPrompt, userPrompt);
           }
 
           if (!response.ok) {
             const errText = await response.text();
-            controller.enqueue(encoder.encode(`\n\n[Error from OpenRouter: ${errText}]`));
+            console.error(`[Quill] OpenRouter error: ${errText}`);
+            controller.enqueue(encoder.encode(`\n\n### Answer Unavailable\n\nQuill found sources but the AI model returned an error. Please try again in a moment.`));
             controller.close();
             return;
           }
@@ -138,7 +189,8 @@ Synthesize a clean, analytical Owaves-style answer to the query using the direct
             }
           }
         } catch (err) {
-          controller.enqueue(encoder.encode(`\n\n[Streaming Error: ${(err as Error).message}]`));
+          console.error('[Quill] Streaming error:', (err as Error).message);
+          controller.enqueue(encoder.encode(`\n\n### Streaming Error\n\n${(err as Error).message}`));
         } finally {
           controller.close();
         }
@@ -153,6 +205,7 @@ Synthesize a clean, analytical Owaves-style answer to the query using the direct
       },
     });
   } catch (err) {
+    console.error('[Quill] Unhandled error:', (err as Error).message);
     return new Response(JSON.stringify({ error: (err as Error).message }), { status: 500 });
   }
 }

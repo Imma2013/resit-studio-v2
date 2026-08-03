@@ -10,9 +10,12 @@
     "convex:dev": "convex dev"
   },
   "dependencies": {
+    "@openai/codex": "^0.146.0",
+    "@openai/codex-sdk": "^0.146.0",
     "cheerio": "^1.0.0-rc.12",
     "clsx": "^2.1.1",
     "convex": "^1.43.0",
+    "duck-duck-scrape": "^2.2.7",
     "firebase": "^10.12.0",
     "framer-motion": "^11.2.10",
     "lucide-react": "^0.380.0",
