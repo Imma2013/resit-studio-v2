@@ -3,150 +3,188 @@ const cors = require('cors');
 require('dotenv').config();
 
 const { searchSearxng, extractDomain } = require('./searxng');
+const { searchDuckDuckGoMcp } = require('./duckduckgo');
 const { fetchAndExtractPage, rankAndFilterQuotes } = require('./scraper');
 const { PRIMARY_MODEL, FALLBACK_MODEL, fetchOpenRouterStream } = require('./openrouter');
+const cache = require('./cache');
+const { consume } = require('./rateLimit');
+const { scrapeWithPlaywright } = require('./playwrightScraper');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
-const DEFAULT_OPENROUTER_KEY = process.env.OPENROUTER_API_KEY || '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';
+const CACHE_TTL_MS = Number(process.env.SEARCH_CACHE_TTL_MS || 1000 * 60 * 60 * 6);
+const RATE_LIMIT = Number(process.env.SEARCH_RATE_LIMIT || 12);
+const RATE_WINDOW_MS = Number(process.env.SEARCH_RATE_WINDOW_MS || 1000 * 60 * 60);
 
-app.use(cors());
-app.use(express.json());
+app.set('trust proxy', 1);
+app.use(cors({ origin: process.env.ALLOWED_ORIGIN?.split(',') || true, methods: ['GET', 'POST'] }));
+app.use(express.json({ limit: '12kb' }));
 
-app.get('/health', (req, res) => {
-  res.json({ status: 'ok', service: 'Quill Backend API' });
+app.get('/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'quill-backend',
+    searchProvider: process.env.SEARXNG_URL ? 'searxng' : 'unconfigured',
+    duckDuckGoFallbackEnabled: Boolean(process.env.DDG_MCP_SEARCH_URL),
+  });
 });
 
+function writeMetadata(res, payload) {
+  res.write(`${JSON.stringify({ type: 'metadata', ...payload })}\n---META---\n`);
+}
+
+function buildPrompt(query, quotes) {
+  const quoteContext = quotes.map(quote =>
+    `[${quote.id}] ${quote.authorOrPublisher} — ${quote.sourceUrl}\n${quote.verbatimQuote}`
+  ).join('\n\n');
+
+  return {
+    systemPrompt: `You are Quill, an evidence-first search writer. Write a concise newsletter-style answer using only the supplied evidence excerpts. Never invent a quotation, attribution, date, statistic, or source. Do not claim an excerpt is human-verified. If the evidence is weak or conflicting, say so plainly.\n\nUse Markdown sections beginning with ###. For each key section, insert exactly one quote placeholder such as [[quote:Q1]], then explain what the excerpt supports. Do not write quotation marks or attribution lines yourself; Quill renders the exact source text for every placeholder. Use at most three quote placeholders and only the IDs provided.`,
+    userPrompt: `Question: ${query}\n\nEvidence excerpts:\n${quoteContext}\n\nWrite the answer now.`,
+  };
+}
+
+async function discoverEvidence(query) {
+  let searchResults = await searchSearxng(query, process.env.SEARXNG_URL);
+  if (searchResults.length < 3) {
+    const fallbackResults = await searchDuckDuckGoMcp(query);
+    const seenUrls = new Set(searchResults.map(result => result.url));
+    searchResults = [...searchResults, ...fallbackResults.filter(result => !seenUrls.has(result.url))].slice(0, 8);
+  }
+  if (searchResults.length === 0) throw new Error('No web sources were available for this search.');
+
+  const pages = await Promise.all(searchResults.slice(0, 5).map(result => fetchAndExtractPage(result.url, result.title)));
+  const rawItems = pages.flatMap(page => [
+    ...page.verbatimQuotes.map(text => ({ url: page.url, domain: page.domain, text })),
+    ...page.paragraphs.map(text => ({ url: page.url, domain: page.domain, text })),
+  ]);
+  const quotes = rankAndFilterQuotes(query, rawItems).map((quote, index) => ({ ...quote, id: `Q${index + 1}` }));
+
+  if (quotes.length === 0) {
+    throw new Error('Quill found sources, but not enough readable evidence to write a quoted answer.');
+  }
+
+  const sources = searchResults.map(result => ({
+    title: result.title,
+    url: result.url,
+    domain: extractDomain(result.url),
+    snippet: result.content,
+    quoteCount: quotes.filter(quote => quote.sourceUrl === result.url).length,
+  }));
+  return { sources, quotes };
+}
+
 app.post('/api/search', async (req, res) => {
+  const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+  if (query.length < 3 || query.length > 500) {
+    return res.status(400).json({ error: 'Enter a search question between 3 and 500 characters.' });
+  }
+  if (!process.env.OPENROUTER_API_KEY) {
+    return res.status(503).json({ error: 'Quill is missing its server-side OpenRouter configuration.' });
+  }
+
+  const rate = consume(req.ip, { limit: RATE_LIMIT, windowMs: RATE_WINDOW_MS });
+  if (!rate.allowed) {
+    res.setHeader('Retry-After', Math.ceil(rate.retryAfterMs / 1000));
+    return res.status(429).json({ error: 'Search limit reached. Please try again later.' });
+  }
+
+  res.setHeader('X-RateLimit-Remaining', String(rate.remaining));
+  const cacheKey = cache.normalizeQuery(query);
+  const cached = cache.get(cacheKey);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  if (cached) {
+    writeMetadata(res, { ...cached.metadata, cached: true });
+    res.write(cached.answerMarkdown);
+    return res.end();
+  }
+
   try {
-    const { query, openRouterKey, model } = req.body;
-
-    if (!query) {
-      return res.status(400).json({ error: 'Query is required' });
+    const metadata = await discoverEvidence(query);
+    writeMetadata(res, { ...metadata, cached: false });
+    const { systemPrompt, userPrompt } = buildPrompt(query, metadata.quotes);
+    let response = await fetchOpenRouterStream(process.env.OPENROUTER_API_KEY, PRIMARY_MODEL, systemPrompt, userPrompt);
+    let modelUsed = PRIMARY_MODEL;
+    if (!response.ok) {
+      response = await fetchOpenRouterStream(process.env.OPENROUTER_API_KEY, FALLBACK_MODEL, systemPrompt, userPrompt);
+      modelUsed = FALLBACK_MODEL;
     }
+    if (!response.ok || !response.body) throw new Error('The answer model is temporarily unavailable.');
 
-    const apiKey = openRouterKey || DEFAULT_OPENROUTER_KEY;
-    if (!apiKey) {
-      return res.status(401).json({ error: 'OpenRouter API key is required.' });
-    }
-
-    // Step 1: Execute SearXNG Search
-    const searchResults = await searchSearxng(query, process.env.SEARXNG_URL);
-
-    if (searchResults.length === 0) {
-      return res.status(404).json({ error: 'No web search results found.' });
-    }
-
-    const sources = searchResults.map(r => ({
-      title: r.title,
-      url: r.url,
-      domain: extractDomain(r.url),
-      snippet: r.content,
-    }));
-
-    // Step 2: Extract verbatim quotes
-    const pageScrapes = await Promise.all(
-      searchResults.slice(0, 5).map(r => fetchAndExtractPage(r.url, r.title))
-    );
-
-    const rawItems = [];
-    pageScrapes.forEach(p => {
-      p.verbatimQuotes.forEach(q => rawItems.push({ url: p.url, domain: p.domain, text: q }));
-      p.paragraphs.forEach(pr => rawItems.push({ url: p.url, domain: p.domain, text: pr }));
-    });
-
-    const rankedQuotes = rankAndFilterQuotes(query, rawItems);
-
-    // Step 3: Stream SSE response
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-
-    const metaChunk = JSON.stringify({
-      type: 'metadata',
-      sources: sources.map(s => ({ ...s, quoteCount: rankedQuotes.filter(q => q.sourceUrl === s.url).length })),
-      quotes: rankedQuotes,
-    }) + '\n---META---\n';
-
-    res.write(metaChunk);
-
-    const sourcesContext = sources.map((s, idx) => `[${idx + 1}] ${s.title} (${s.domain}): ${s.url}`).join('\n');
-    const quotesContext = rankedQuotes
-      .map((q, idx) => `Quote Candidate ${idx + 1} from ${q.authorOrPublisher} (${q.sourceUrl}):\n"${q.verbatimQuote}"`)
-      .join('\n\n');
-
-    const systemPrompt = `You are Quill, an ultra-clean analytical AI search assistant that writes answers in the style of Owaves and top analytical publications.
-
-CRITICAL GROUND RULES (OWAVES EDITORIAL STYLE):
-1. YOUR PRIMARY DUTY IS TO USE VERBATIM QUOTES. Do NOT rely solely on paraphrased summaries.
-2. Render verbatim quotes naturally with clean quotation marks: “...”
-3. Below every quote, include an explicit attribution line with source name and inline citation badge:
-   — Author / Source Name [1]
-4. Follow each quote with concise context commentary.
-5. Structure your response into clear topic subheadings (e.g. ### 6:30 AM: Work or ### Product Focus: Speed).
-6. Ultra-clean typography, zero fluff.`;
-
-    const userPrompt = `Query: "${query}"
-
-PRIMARY VERIFIED SOURCES:
-${sourcesContext}
-
-AVAILABLE DIRECT VERBATIM QUOTES:
-${quotesContext}
-
-Synthesize a clean, analytical Owaves-style answer to the query using the direct quotes above.`;
-
-    const chosenModel = model || PRIMARY_MODEL;
-    let streamRes = await fetchOpenRouterStream(apiKey, chosenModel, systemPrompt, userPrompt);
-
-    if (!streamRes.ok && chosenModel === PRIMARY_MODEL) {
-      console.warn(`Primary model (${PRIMARY_MODEL}) failed, switching to fallback (${FALLBACK_MODEL})...`);
-      streamRes = await fetchOpenRouterStream(apiKey, FALLBACK_MODEL, systemPrompt, userPrompt);
-    }
-
-    if (!streamRes.ok) {
-      const errText = await streamRes.text();
-      res.write(`\n\n[Error from OpenRouter: ${errText}]`);
-      return res.end();
-    }
-
-    const reader = streamRes.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let answerMarkdown = '';
+    let incompleteLine = '';
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-
-      const chunk = decoder.decode(value, { stream: true });
-      const lines = chunk.split('\n');
-
+      const lines = (incompleteLine + decoder.decode(value, { stream: true })).split('\n');
+      incompleteLine = lines.pop() || '';
       for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const dataStr = line.replace('data: ', '').trim();
-          if (dataStr === '[DONE]') continue;
-          try {
-            const parsed = JSON.parse(dataStr);
-            const content = parsed.choices?.[0]?.delta?.content || '';
-            if (content) res.write(content);
-          } catch {
-            // Ignore partial SSE
+        if (!line.startsWith('data: ')) continue;
+        const data = line.slice(6).trim();
+        if (!data || data === '[DONE]') continue;
+        try {
+          const content = JSON.parse(data).choices?.[0]?.delta?.content || '';
+          if (content) {
+            answerMarkdown += content;
+            res.write(content);
           }
+        } catch {
+          // An incomplete provider event is ignored rather than rendered as answer text.
         }
       }
     }
 
+    cache.set(cacheKey, { metadata: { ...metadata, modelUsed }, answerMarkdown }, CACHE_TTL_MS);
     res.end();
-  } catch (err) {
-    console.error('Search API error:', err);
-    if (!res.headersSent) {
-      res.status(500).json({ error: err.message });
-    } else {
-      res.write(`\n\n[Server Error: ${err.message}]`);
-      res.end();
-    }
+  } catch (error) {
+    res.write(`### Evidence unavailable\n\nQuill could not assemble enough readable source evidence for this question. ${error.message}`);
+    res.end();
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Quill Backend Service running on port ${PORT}`);
+// --- NEW TOOL ENDPOINTS FOR VERCEL FRONTEND ---
+
+app.post('/api/tools/search', async (req, res) => {
+  const query = req.body?.query;
+  if (!query) return res.status(400).json({ error: 'Query is required' });
+
+  try {
+    let results = [];
+    if (process.env.SEARXNG_URL) {
+      try {
+        results = await searchSearxng(query, process.env.SEARXNG_URL);
+      } catch (e) {
+        console.warn('SearXNG failed, falling back to DDG', e.message);
+      }
+    }
+    
+    if (results.length === 0) {
+      const fallbackResults = await searchDuckDuckGoMcp(query);
+      results = fallbackResults;
+    }
+    
+    res.json({ results: results.slice(0, 10) });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
 });
+
+app.post('/api/tools/scrape', async (req, res) => {
+  const url = req.body?.url;
+  if (!url) return res.status(400).json({ error: 'URL is required' });
+
+  try {
+    const data = await scrapeWithPlaywright(url);
+    res.json(data);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.listen(PORT, () => console.log(`Quill backend listening on ${PORT}`));
