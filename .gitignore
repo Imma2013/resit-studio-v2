@@ -1,0 +1,16 @@
+node_modules
+backend/node_modules
+.next
+.convex
+build
+dist
+.env
+.env.local
+*.log
+*.png
+.cache
+.config
+.local
+.gemini
+scratch
+vercel
