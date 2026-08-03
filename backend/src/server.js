@@ -150,6 +150,32 @@ app.post('/api/search', async (req, res) => {
 
 // --- NEW TOOL ENDPOINTS FOR VERCEL FRONTEND ---
 
+const { runAgenticSearch } = require('./agent');
+
+app.post('/api/agent', async (req, res) => {
+  const query = req.body?.query;
+  const openRouterKey = req.body?.openRouterKey;
+  const model = req.body?.model;
+  
+  if (!query) return res.status(400).json({ error: 'Query is required' });
+
+  try {
+    const finalAnswer = await runAgenticSearch(query, openRouterKey, model);
+    // Vercel frontend expects an SSE stream, so we simulate the final stream chunk
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+    
+    // Write out the meta chunk if needed, but here we just stream the markdown
+    const encoder = new TextEncoder();
+    res.write(finalAnswer);
+    res.end();
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.post('/api/tools/search', async (req, res) => {
   const query = req.body?.query;
   if (!query) return res.status(400).json({ error: 'Query is required' });
