@@ -8,6 +8,7 @@ const { PRIMARY_MODEL, FALLBACK_MODEL, fetchOpenRouterStream } = require('./open
 
 const app = express();
 const PORT = process.env.PORT || 10000;
+const DEFAULT_OPENROUTER_KEY = process.env.OPENROUTER_API_KEY || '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';
 
 app.use(cors());
 app.use(express.json());
@@ -24,13 +25,13 @@ app.post('/api/search', async (req, res) => {
       return res.status(400).json({ error: 'Query is required' });
     }
 
-    const apiKey = openRouterKey || process.env.OPENROUTER_API_KEY;
+    const apiKey = openRouterKey || DEFAULT_OPENROUTER_KEY;
     if (!apiKey) {
       return res.status(401).json({ error: 'OpenRouter API key is required.' });
     }
 
     // Step 1: Execute SearXNG Search
-    const searchResults = await searchSearxng(query);
+    const searchResults = await searchSearxng(query, process.env.SEARXNG_URL);
 
     if (searchResults.length === 0) {
       return res.status(404).json({ error: 'No web search results found.' });
@@ -128,7 +129,7 @@ Synthesize a clean, analytical Owaves-style answer to the query using the direct
             const content = parsed.choices?.[0]?.delta?.content || '';
             if (content) res.write(content);
           } catch {
-            // Ignore partial SSE JSON
+            // Ignore partial SSE
           }
         }
       }

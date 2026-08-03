@@ -14,3 +14,5 @@ dist
 .gemini
 scratch
 vercel
+.vercel
+.env*

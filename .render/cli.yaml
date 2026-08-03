@@ -1,0 +1,9 @@
+version: 1
+workspace: tea-d8khrjtdt1ts73a3iveg
+workspace_name: Lloyd's workspace
+api:
+    key: rnd_7pEKa3BctRwziQzgD1JU60bbxxDx
+    expires_at: 1786326337
+    host: https://api.render.com/v1/
+    refreshtoken: rnd_RRjplxRtzlmAbKAX76aiYlCFENpc
+dashboard_url: https://dashboard.render.com
