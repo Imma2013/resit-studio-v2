@@ -1,5 +1,5 @@
-const PRIMARY_MODEL = 'google/gemma-4-26b-a4b-it:free';
-const FALLBACK_MODEL = 'openai/gpt-oss-20b:free';
+const PRIMARY_MODEL = process.env.OPENROUTER_PRIMARY_MODEL || 'google/gemma-4-26b-a4b-it:free';
+const FALLBACK_MODEL = process.env.OPENROUTER_FALLBACK_MODEL || 'openai/gpt-oss-20b:free';
 
 async function fetchOpenRouterStream(apiKey, modelName, systemPrompt, userPrompt) {
   return await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -18,6 +18,7 @@ async function fetchOpenRouterStream(apiKey, modelName, systemPrompt, userPrompt
       ],
       stream: true,
       temperature: 0.2,
+      max_tokens: 1200,
     }),
   });
 }

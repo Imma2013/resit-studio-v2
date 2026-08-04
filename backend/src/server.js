@@ -2,13 +2,11 @@ const express = require('express');
 const cors = require('cors');
 require('dotenv').config();
 
-const { searchSearxng, extractDomain } = require('./searxng');
-const { searchDuckDuckGoMcp } = require('./duckduckgo');
-const { fetchAndExtractPage, rankAndFilterQuotes } = require('./scraper');
+const { searchFirecrawl } = require('./firecrawl');
+const { rankAndFilterQuotes } = require('./scraper');
 const { PRIMARY_MODEL, FALLBACK_MODEL, fetchOpenRouterStream } = require('./openrouter');
 const cache = require('./cache');
 const { consume } = require('./rateLimit');
-const { scrapeWithPlaywright } = require('./playwrightScraper');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
@@ -23,14 +21,21 @@ app.use(express.json({ limit: '12kb' }));
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
-    service: 'quill-backend',
-    searchProvider: process.env.SEARXNG_URL ? 'searxng' : 'unconfigured',
-    duckDuckGoFallbackEnabled: Boolean(process.env.DDG_MCP_SEARCH_URL),
+    service: 'alpine-backend',
+    searchProvider: 'firecrawl',
   });
 });
 
 function writeMetadata(res, payload) {
   res.write(`${JSON.stringify({ type: 'metadata', ...payload })}\n---META---\n`);
+}
+
+function extractDomain(urlStr) {
+  try {
+    return new URL(urlStr).hostname.replace(/^www\./, '');
+  } catch {
+    return 'web';
+  }
 }
 
 function buildPrompt(query, quotes) {
@@ -39,38 +44,66 @@ function buildPrompt(query, quotes) {
   ).join('\n\n');
 
   return {
-    systemPrompt: `You are Quill, an evidence-first search writer. Write a concise newsletter-style answer using only the supplied evidence excerpts. Never invent a quotation, attribution, date, statistic, or source. Do not claim an excerpt is human-verified. If the evidence is weak or conflicting, say so plainly.\n\nUse Markdown sections beginning with ###. For each key section, insert exactly one quote placeholder such as [[quote:Q1]], then explain what the excerpt supports. Do not write quotation marks or attribution lines yourself; Quill renders the exact source text for every placeholder. Use at most three quote placeholders and only the IDs provided.`,
+    systemPrompt: `You are Alpine, an ultra-clean, quote-first AI search engine.
+Your goal is to synthesize structured search answers (like Perplexity/Claude) combined with Owaves/Lenny's Newsletter style editorial quotes.
+
+Write a clean response using Markdown sections starting with ###.
+Insert quote placeholders like [[quote:Q1]] for key evidence, then explain what the quote supports.
+At most three quote placeholders. Do not invent quotations or attributions.`,
     userPrompt: `Question: ${query}\n\nEvidence excerpts:\n${quoteContext}\n\nWrite the answer now.`,
   };
 }
 
 async function discoverEvidence(query) {
-  let searchResults = await searchSearxng(query, process.env.SEARXNG_URL);
-  if (searchResults.length < 3) {
-    const fallbackResults = await searchDuckDuckGoMcp(query);
-    const seenUrls = new Set(searchResults.map(result => result.url));
-    searchResults = [...searchResults, ...fallbackResults.filter(result => !seenUrls.has(result.url))].slice(0, 8);
+  const firecrawlResults = await searchFirecrawl(query);
+  if (!firecrawlResults || firecrawlResults.length === 0) {
+    throw new Error('Firecrawl returned no web sources for this search.');
   }
-  if (searchResults.length === 0) throw new Error('No web sources were available for this search.');
 
-  const pages = await Promise.all(searchResults.slice(0, 5).map(result => fetchAndExtractPage(result.url, result.title)));
-  const rawItems = pages.flatMap(page => [
-    ...page.verbatimQuotes.map(text => ({ url: page.url, domain: page.domain, text })),
-    ...page.paragraphs.map(text => ({ url: page.url, domain: page.domain, text })),
-  ]);
+  const rawItems = firecrawlResults.flatMap(page => {
+    const pageUrl = page.url || page.metadata?.sourceURL || '';
+    const domain = extractDomain(pageUrl);
+    const content = page.markdown || page.description || page.snippet || '';
+    const paragraphs = content.split('\n\n').filter((p) => p.trim().length > 30);
+
+    return paragraphs.map(text => ({
+      url: pageUrl,
+      domain: domain,
+      text: text.trim()
+    }));
+  });
+
   const quotes = rankAndFilterQuotes(query, rawItems).map((quote, index) => ({ ...quote, id: `Q${index + 1}` }));
 
   if (quotes.length === 0) {
-    throw new Error('Quill found sources, but not enough readable evidence to write a quoted answer.');
+    // If quote ranker filtered everything out, turn raw items directly into quotes
+    const fallbackQuotes = firecrawlResults.slice(0, 3).map((page, index) => ({
+      id: `Q${index + 1}`,
+      verbatimQuote: (page.markdown || page.description || '').substring(0, 300),
+      sourceUrl: page.url || '',
+      authorOrPublisher: extractDomain(page.url || ''),
+      qualityScore: 8,
+    }));
+
+    const sources = firecrawlResults.map(result => ({
+      title: result.title || 'Source',
+      url: result.url || '',
+      domain: extractDomain(result.url || ''),
+      snippet: result.description || '',
+      quoteCount: 1,
+    }));
+
+    return { sources, quotes: fallbackQuotes };
   }
 
-  const sources = searchResults.map(result => ({
-    title: result.title,
-    url: result.url,
-    domain: extractDomain(result.url),
-    snippet: result.content,
+  const sources = firecrawlResults.map(result => ({
+    title: result.title || 'Source',
+    url: result.url || '',
+    domain: extractDomain(result.url || ''),
+    snippet: result.description || '',
     quoteCount: quotes.filter(quote => quote.sourceUrl === result.url).length,
   }));
+
   return { sources, quotes };
 }
 
@@ -78,9 +111,6 @@ app.post('/api/search', async (req, res) => {
   const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
   if (query.length < 3 || query.length > 500) {
     return res.status(400).json({ error: 'Enter a search question between 3 and 500 characters.' });
-  }
-  if (!process.env.OPENROUTER_API_KEY) {
-    return res.status(503).json({ error: 'Quill is missing its server-side OpenRouter configuration.' });
   }
 
   const rate = consume(req.ip, { limit: RATE_LIMIT, windowMs: RATE_WINDOW_MS });
@@ -107,10 +137,13 @@ app.post('/api/search', async (req, res) => {
     const metadata = await discoverEvidence(query);
     writeMetadata(res, { ...metadata, cached: false });
     const { systemPrompt, userPrompt } = buildPrompt(query, metadata.quotes);
-    let response = await fetchOpenRouterStream(process.env.OPENROUTER_API_KEY, PRIMARY_MODEL, systemPrompt, userPrompt);
-    let modelUsed = PRIMARY_MODEL;
+    const userApiKey = req.body?.openRouterKey || process.env.OPENROUTER_API_KEY || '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';
+    const targetModel = req.body?.model || PRIMARY_MODEL;
+
+    let response = await fetchOpenRouterStream(userApiKey, targetModel, systemPrompt, userPrompt);
+    let modelUsed = targetModel;
     if (!response.ok) {
-      response = await fetchOpenRouterStream(process.env.OPENROUTER_API_KEY, FALLBACK_MODEL, systemPrompt, userPrompt);
+      response = await fetchOpenRouterStream(userApiKey, FALLBACK_MODEL, systemPrompt, userPrompt);
       modelUsed = FALLBACK_MODEL;
     }
     if (!response.ok || !response.body) throw new Error('The answer model is temporarily unavailable.');
@@ -135,7 +168,7 @@ app.post('/api/search', async (req, res) => {
             res.write(content);
           }
         } catch {
-          // An incomplete provider event is ignored rather than rendered as answer text.
+          // Ignore partial provider events
         }
       }
     }
@@ -143,12 +176,10 @@ app.post('/api/search', async (req, res) => {
     cache.set(cacheKey, { metadata: { ...metadata, modelUsed }, answerMarkdown }, CACHE_TTL_MS);
     res.end();
   } catch (error) {
-    res.write(`### Evidence unavailable\n\nQuill could not assemble enough readable source evidence for this question. ${error.message}`);
+    res.write(`### Evidence unavailable\n\nAlpine could not assemble search evidence for this question. Error: ${error.message}`);
     res.end();
   }
 });
-
-// --- NEW TOOL ENDPOINTS FOR VERCEL FRONTEND ---
 
 const { runAgenticSearch } = require('./agent');
 
@@ -161,14 +192,11 @@ app.post('/api/agent', async (req, res) => {
 
   try {
     const finalAnswer = await runAgenticSearch(query, openRouterKey, model);
-    // Vercel frontend expects an SSE stream, so we simulate the final stream chunk
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
     
-    // Write out the meta chunk if needed, but here we just stream the markdown
-    const encoder = new TextEncoder();
     res.write(finalAnswer);
     res.end();
   } catch (error) {
@@ -181,36 +209,11 @@ app.post('/api/tools/search', async (req, res) => {
   if (!query) return res.status(400).json({ error: 'Query is required' });
 
   try {
-    let results = [];
-    if (process.env.SEARXNG_URL) {
-      try {
-        results = await searchSearxng(query, process.env.SEARXNG_URL);
-      } catch (e) {
-        console.warn('SearXNG failed, falling back to DDG', e.message);
-      }
-    }
-    
-    if (results.length === 0) {
-      const fallbackResults = await searchDuckDuckGoMcp(query);
-      results = fallbackResults;
-    }
-    
+    const results = await searchFirecrawl(query);
     res.json({ results: results.slice(0, 10) });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
-app.post('/api/tools/scrape', async (req, res) => {
-  const url = req.body?.url;
-  if (!url) return res.status(400).json({ error: 'URL is required' });
-
-  try {
-    const data = await scrapeWithPlaywright(url);
-    res.json(data);
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.listen(PORT, () => console.log(`Quill backend listening on ${PORT}`));
+app.listen(PORT, () => console.log(`Alpine backend listening on ${PORT}`));

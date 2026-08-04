@@ -24,18 +24,18 @@ async function fetchAndExtractPage(url, fallbackTitle) {
     const html = await res.text();
     const $ = cheerio.load(html);
 
-    $('script, style, nav, footer, header, iframe, noscript, svg, .ad, .banner').remove();
+    $('script, style, nav, footer, header, iframe, noscript, svg, .ad, .banner, [aria-hidden="true"]').remove();
 
     const title = $('h1').first().text().trim() || $('title').text().trim() || fallbackTitle;
     const paragraphs = [];
     const verbatimQuotes = [];
 
-    $('p, blockquote, article p').each((_, el) => {
+    $('article p, main p, blockquote, p').each((_, el) => {
       const text = $(el).text().replace(/\s+/g, ' ').trim();
       if (text.length >= 40 && text.length <= 1000) {
         paragraphs.push(text);
 
-        if (text.includes('"') || text.includes('“') || text.includes('\'') || text.includes('said') || text.includes('stated')) {
+        if (text.includes('"') || text.includes('“') || /\b(said|stated|told|recalled|according to)\b/i.test(text)) {
           verbatimQuotes.push(text);
         }
       }
@@ -45,8 +45,8 @@ async function fetchAndExtractPage(url, fallbackTitle) {
       url,
       title,
       domain,
-      paragraphs: paragraphs.slice(0, 15),
-      verbatimQuotes: verbatimQuotes.slice(0, 10),
+      paragraphs: [...new Set(paragraphs)].slice(0, 20),
+      verbatimQuotes: [...new Set(verbatimQuotes)].slice(0, 10),
     };
   } catch (err) {
     return { url, title: fallbackTitle, domain, paragraphs: [], verbatimQuotes: [] };
@@ -61,7 +61,7 @@ function rankAndFilterQuotes(query, rawItems) {
     const text = item.text.trim();
     if (!text || text.length < 30) continue;
 
-    let score = 50;
+    let score = 35;
 
     if (/\d+/.test(text)) score += 10;
     if (/[A-Z][a-z]+ [A-Z][a-z]+/.test(text)) score += 10;
@@ -78,7 +78,7 @@ function rankAndFilterQuotes(query, rawItems) {
       score -= 40;
     }
 
-    if (score >= 45) {
+    if (score >= 50) {
       ranked.push({
         verbatimQuote: text,
         sourceUrl: item.url,
@@ -88,7 +88,16 @@ function rankAndFilterQuotes(query, rawItems) {
     }
   }
 
-  return ranked.sort((a, b) => b.qualityScore - a.qualityScore).slice(0, 8);
+  const seen = new Set();
+  return ranked
+    .sort((a, b) => b.qualityScore - a.qualityScore)
+    .filter(item => {
+      const key = item.verbatimQuote.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 8);
 }
 
 module.exports = { fetchAndExtractPage, rankAndFilterQuotes };

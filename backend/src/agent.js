@@ -1,14 +1,13 @@
 const OpenAI = require('openai');
-const { searchDuckDuckGoMcp } = require('./duckduckgo');
-const { scrapeWithPlaywright } = require('./playwrightScraper');
+const { searchFirecrawl } = require('./firecrawl');
 
 async function runAgenticSearch(query, openRouterKey, modelName) {
   const openai = new OpenAI({
     baseURL: 'https://openrouter.ai/api/v1',
-    apiKey: openRouterKey || process.env.OPENROUTER_API_KEY,
+    apiKey: openRouterKey || process.env.OPENROUTER_API_KEY || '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',
     defaultHeaders: {
-      'HTTP-Referer': 'https://quill-search.vercel.app',
-      'X-Title': 'Quill AI Agent',
+      'HTTP-Referer': 'https://alpine-search.vercel.app',
+      'X-Title': 'Alpine AI Agent',
     },
   });
 
@@ -16,8 +15,8 @@ async function runAgenticSearch(query, openRouterKey, modelName) {
     {
       type: "function",
       function: {
-        name: "search_web",
-        description: "Search the web to find relevant URLs using DuckDuckGo.",
+        name: "search_firecrawl",
+        description: "Search the web and extract page markdown content exclusively using Firecrawl.",
         parameters: {
           type: "object",
           properties: {
@@ -26,46 +25,33 @@ async function runAgenticSearch(query, openRouterKey, modelName) {
           required: ["search_query"],
         },
       },
-    },
-    {
-      type: "function",
-      function: {
-        name: "read_page",
-        description: "Fetch and read the full text content of a specific webpage url. Use this on search results to gather detailed evidence.",
-        parameters: {
-          type: "object",
-          properties: {
-            url: { type: "string" },
-          },
-          required: ["url"],
-        },
-      },
     }
   ];
 
+  const systemPrompt = `You are Alpine, an ultra-clean, quote-first AI search engine.
+Your goal is to answer queries by combining Perplexity/Claude structured synthesis with Owaves/Lenny's Newsletter editorial verbatim blockquotes.
+
+CRITICAL INSTRUCTIONS:
+1. Always use search_firecrawl to retrieve web evidence.
+2. Group your final answer into structured markdown sections starting with ### headings (e.g. ### Overview, ### Key Strategies, ### Primary Takeaways).
+3. Whenever you find authentic quotes or human statements in the sources, include them as explicit blockquotes with left vertical bars, styled with double quotes and speaker attributions like:
+   > "Verbatim quote text here..."
+   — [Speaker Name or Publication]
+4. Include source link chips [Domain] for key claims.
+5. Ground every claim in retrieved evidence. Never hallucinate.`;
+
   const messages = [
-    {
-      role: 'system',
-      content: `You are Quill, an ultra-clean analytical AI search assistant.
-1. Use the search_web tool to find information.
-2. Read 1 or 2 relevant URLs using read_page.
-3. Then output your final answer directly to the user in a clean, professional markdown format with citations.
-Never guess information; always rely on the web search.`
-    },
-    {
-      role: 'user',
-      content: query
-    }
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: query }
   ];
 
   let loopCount = 0;
-  while (loopCount < 5) {
+  while (loopCount < 4) {
     loopCount++;
-    console.log(`[Agent] Iteration ${loopCount} for query: ${query}`);
+    console.log(`[Alpine Agent] Iteration ${loopCount} for query: ${query}`);
     
-    // Call the model (no streaming during tool loop)
     const response = await openai.chat.completions.create({
-      model: modelName || 'google/gemma-4-26b-a4b-it:free',
+      model: modelName || 'openai/gpt-oss-20b:free',
       messages: messages,
       tools: tools,
       tool_choice: "auto",
@@ -79,18 +65,13 @@ Never guess information; always rely on the web search.`
         let toolResult = "";
         try {
           const args = JSON.parse(toolCall.function.arguments);
-          if (toolCall.function.name === 'search_web') {
-            console.log(`[Agent] Running search_web for: ${args.search_query}`);
-            const results = await searchDuckDuckGoMcp(args.search_query);
+          if (toolCall.function.name === 'search_firecrawl') {
+            console.log(`[Alpine Agent] Running search_firecrawl for: ${args.search_query}`);
+            const results = await searchFirecrawl(args.search_query);
             toolResult = JSON.stringify(results.slice(0, 5));
-          } else if (toolCall.function.name === 'read_page') {
-            console.log(`[Agent] Running read_page for: ${args.url}`);
-            const data = await scrapeWithPlaywright(args.url);
-            // truncate content to save tokens
-            toolResult = data.content.substring(0, 10000); 
           }
         } catch (e) {
-          toolResult = `Error running tool: ${e.message}`;
+          toolResult = `Error running Firecrawl: ${e.message}`;
         }
         messages.push({
           tool_call_id: toolCall.id,
@@ -100,14 +81,11 @@ Never guess information; always rely on the web search.`
         });
       }
     } else {
-      // No more tool calls, we have the final answer. 
-      // If we want to stream the final answer back to Vercel, we can just return the text, 
-      // or we can request a final streaming response.
       return responseMessage.content;
     }
   }
   
-  return "Agent reached maximum tool iterations without finding a final answer.";
+  return "Alpine agent reached maximum tool iterations.";
 }
 
 module.exports = { runAgenticSearch };

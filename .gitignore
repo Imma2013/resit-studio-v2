@@ -16,3 +16,8 @@ scratch
 vercel
 .vercel
 .env*
+google-cloud-sdk
+.cursor
+Vane
+quill
+*.tsbuildinfo

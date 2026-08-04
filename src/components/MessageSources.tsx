@@ -25,7 +25,7 @@ export default function MessageSources({ sources }: MessageSourcesProps) {
       <div className="flex items-center justify-between mb-3">
         <h3 className="text-xs font-semibold uppercase tracking-wider text-light-muted dark:text-dark-muted flex items-center gap-1.5">
           <Globe className="w-3.5 h-3.5 text-orange-500" />
-          <span>Primary Verified Sources ({sources.length})</span>
+          <span>Sources used ({sources.length})</span>
         </h3>
         {sources.length > 4 && (
           <button
@@ -82,7 +82,7 @@ export default function MessageSources({ sources }: MessageSourcesProps) {
             <div className="flex items-center justify-between pb-4 border-b border-light-border dark:border-dark-border">
               <h3 className="font-bold text-lg text-light-text dark:text-dark-text flex items-center gap-2">
                 <Globe className="w-5 h-5 text-orange-500" />
-                <span>All Verified Web Sources</span>
+                <span>All source links</span>
               </h3>
               <button
                 onClick={() => setIsModalOpen(false)}
